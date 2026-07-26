@@ -1,88 +1,100 @@
-# BNGLForge
+```
 
-BNGLForge prepares `.bngl` models for MolClustPy.
-
-## Files
-
-* `converter.py`: conversion code
-* `run.py`: converts one BNGL file
-* `metadata_compatibility.py`: checks metadata before converting
-
-## Requirements
-
-* Python 3.10 or newer
-* BioNetGen and `BNG2.pl` for validation
-
-## Convert one model
-
-### macOS/Linux
+with:
 
 ```bash
-python3 run.py <model>.bngl
+python3 metadata_compatibility.py <root-folder> -nfsim
 ```
 
-### Windows
+Overwrite existing converted files:
 
-```powershell
-py run.py <model>.bngl
+```bash
+python3 metadata_compatibility.py \
+  <root-folder> -molclustpy --force
 ```
 
-The original file is kept. The output is:
+Only one compatibility flag may be used at a time. The script prints the
+number of files created and the number that failed.
+
+### RuleHub example
+
+```bash
+python3 metadata_compatibility.py \
+  RuleHub/Published/Mitra2019/04-egfrnf -nfsim
+```
+
+## Project 3: Generate a MolClustPy notebook
+
+Project 3 takes:
 
 ```text
 <model>_molclustpy.bngl
 ```
 
-The converter:
+and creates:
 
-* Adds `writeXML()`
-* Changes the simulation method to `nf`
-* Removes unnecessary actions
-* Changes empty molecules such as `A()` to `A(site)`
-* Preserves numeric values
-* Can validate the output with BioNetGen
-
-### Options
-
-Skip validation:
-
-```bash
-python3 run.py <model>.bngl --skip-validation
+```text
+<model>_molclustpy.ipynb
 ```
 
-Specify `BNG2.pl`:
+The notebook is saved beside the BNGL model.
+
+### macOS/Linux
 
 ```bash
-python3 run.py <model>.bngl --validator /path/to/BNG2.pl
+python3 project3.py <model>_molclustpy.bngl
 ```
 
-Overwrite an existing output:
+### Windows
 
-```bash
-python3 run.py <model>.bngl --force
+```powershell
+py project3.py <model>_molclustpy.bngl
 ```
 
-## Convert using metadata
-
-The folder must contain `metadata.yaml` and one `.bngl` file.
-
-Check MolClustPy compatibility:
+Set the number of NFsim trials:
 
 ```bash
-python3 metadata_compatibility.py <folder> -molclustpy
+python3 project3.py \
+  <model>_molclustpy.bngl --num-runs 20
 ```
 
-Check NFsim compatibility:
+Overwrite an existing notebook:
 
 ```bash
-python3 metadata_compatibility.py <folder> -nfsim
+python3 project3.py \
+  <model>_molclustpy.bngl --force
 ```
 
-The script converts the model only when the selected compatibility value is `true`.
+The generated notebook keeps the structure of the original MolClustPy
+template and updates only model-specific values:
 
-### RuleHub example
+- adds the BNGL filename at the top
+- finds the BNGL file beside the notebook or searches the home folder
+- sets `t_end`, `n_steps`, and the number of trials
+- changes observable indexes to match the model
+- fixes the molecule-count list only when it does not match the molecule
+  type list
+- changes the cluster-size range
+- selects a molecule that forms bonds for the 3B bond-count plot
+- comments out the 3B plot when the model does not form molecular bonds
 
-```bash
-python3 scripts/metadata_compatibility.py \
-Published/Mitra2019/04-egfrnf -nfsim
+The import, simulation, and analysis cells are locked but remain
+expanded. Plotting cells remain editable.
+
+## Complete workflow
+
+```text
+Source BNGL model
+    |
+    | Project 1 or Project 2
+    v
+<model>_molclustpy.bngl
+    |
+    | Project 3
+    v
+<model>_molclustpy.ipynb
+    |
+    | Open in the MolClustPy environment and run all cells
+    v
+NFsim results and MolClustPy plots
 ```
