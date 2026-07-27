@@ -1,430 +1,382 @@
-import ast
-import re
+#!/usr/bin/env python3
 import sys
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-
 DUMMY_SITE = "site"
-SIMULATE_NAMES = ("simulate", "simulate_ode", "simulate_ssa", "simulate_nf")
-REMOVED_ACTIONS = (
-    "generate_network",
-    "simulate",
-    "simulate_ode",
-    "simulate_ssa",
-    "simulate_nf",
-    "writeXML",
-)
+SIM_NAMES = ("simulate_ode", "simulate_nf", "simulate_ssa", "simulate")
+ACTION_NAMES = ("generate_network", "writexml") + SIM_NAMES
 
 
 def split_comment(line):
-    ending = "\r\n" if line.endswith("\r\n") else "\n" if line.endswith("\n") else ""
-    raw = line[:-len(ending)] if ending else line
-    code, marker, comment = raw.partition("#")
-    return code, (marker + comment if marker else ""), ending
+    i = line.find("#")
+    return (line, "") if i < 0 else (line[:i], line[i:])
 
 
-def block(lines, name):
+def clean_line(line):
+    return " ".join(split_comment(line)[0].strip().lower().split())
+
+
+def find_block(lines, name):
     start = None
-    opening = "begin " + name.lower()
-    closing = "end " + name.lower()
 
-    for index, line in enumerate(lines):
-        code, _, _ = split_comment(line)
-        clean = " ".join(code.strip().lower().rstrip(";").split())
+    for i, line in enumerate(lines):
+        text = clean_line(line)
 
-        if clean == opening:
-            start = index
-        elif clean == closing and start is not None:
-            return start, index
+        if text == "begin " + name:
+            start = i
+        elif start is not None and text == "end " + name:
+            return start, i
 
     return None
 
 
-def decimal_number(value):
-    try:
-        number = Decimal(value)
-    except InvalidOperation:
-        return None
+def call_name(line):
+    code = split_comment(line)[0]
+    i = code.find("(")
 
-    if not number.is_finite():
-        return None
-
-    return number
+    return "" if i < 0 else code[:i].strip().lower()
 
 
-def integer_text(number, label):
-    if number < 0 or number != number.to_integral_value():
-        raise ValueError(f"{label} must be a nonnegative integer; got {number}")
-    return str(int(number))
+def molecule_changes(lines):
+    block = find_block(lines, "molecule types")
+    changes = {}
 
+    if block is None:
+        return changes
 
-def expression_value(expression, parameters, resolving=None):
-    """Safely evaluate arithmetic expressions containing known parameters."""
-    resolving = set() if resolving is None else resolving
-    tree = ast.parse(expression, mode="eval")
+    for line in lines[block[0] + 1:block[1]]:
+        words = split_comment(line)[0].strip().split()
 
-    def evaluate(node):
-        if isinstance(node, ast.Expression):
-            return evaluate(node.body)
-
-        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
-            return Decimal(str(node.value))
-
-        if isinstance(node, ast.Name):
-            name = node.id
-            if name in resolving:
-                raise ValueError(f"circular parameter reference: {name}")
-            if name not in parameters:
-                raise ValueError(f"unknown parameter in population expression: {name}")
-            return expression_value(
-                parameters[name],
-                parameters,
-                resolving | {name},
-            )
-
-        if isinstance(node, ast.UnaryOp):
-            value = evaluate(node.operand)
-            if isinstance(node.op, ast.UAdd):
-                return value
-            if isinstance(node.op, ast.USub):
-                return -value
-
-        if isinstance(node, ast.BinOp):
-            left = evaluate(node.left)
-            right = evaluate(node.right)
-
-            if isinstance(node.op, ast.Add):
-                return left + right
-            if isinstance(node.op, ast.Sub):
-                return left - right
-            if isinstance(node.op, ast.Mult):
-                return left * right
-            if isinstance(node.op, ast.Div):
-                return left / right
-            if isinstance(node.op, ast.Pow):
-                return left ** int(right)
-
-        raise ValueError("unsupported population expression: " + expression)
-
-    return evaluate(tree)
-
-
-def parameter_definitions(lines):
-    found = block(lines, "parameters")
-    if found is None:
-        return {}, {}
-
-    first, last = found
-    expressions = {}
-    indexes = {}
-
-    for index in range(first + 1, last):
-        code, _, _ = split_comment(lines[index])
-        clean = code.strip()
-
-        if not clean:
+        if not words:
             continue
 
-        clean = clean.replace("=", " ", 1) if "=" in clean else clean
-        parts = clean.split(None, 1)
+        item = words[0].rstrip(";")
+        left = item.find("(")
+        right = item.rfind(")")
 
-        if len(parts) == 2:
-            name, expression = parts
-            expressions[name] = expression.strip()
-            indexes[name] = index
+        if left < 0 or right < 0:
+            continue
 
-    return expressions, indexes
+        name = item[:left]
+        sites = item[left + 1:right]
+        numeric = {}
 
+        for site in sites.split(","):
+            site = site.strip()
 
-def replace_parameter_value(line, name, value):
-    code, comment, ending = split_comment(line)
-    indentation = code[:len(code) - len(code.lstrip())]
-    separator = " = " if re.match(rf"^\s*{re.escape(name)}\s*=", code) else " "
-    return f"{indentation}{name}{separator}{value}{comment}{ending}"
+            if site.isdigit():
+                numeric[site] = "site" + site
 
+        changes[name] = (not sites.strip(), numeric)
 
-def declared_empty_molecules(lines):
-    found = block(lines, "molecule types")
-    if found is None:
-        raise ValueError("molecule types block is missing")
-
-    first, last = found
-    pattern = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z_]\w*)\s*\(\s*\)")
-    names = set()
-
-    for line in lines[first + 1:last]:
-        code, _, _ = split_comment(line)
-        names.update(match.group(1) for match in pattern.finditer(code))
-
-    return names
+    return changes
 
 
-def replace_empty_sites(lines, names):
-    if not names:
-        return
+def replace_sites(text, molecule, change):
+    target = molecule + "("
+    dummy, numeric = change
+    position = 0
 
-    patterns = {
-        name: re.compile(
-            rf"(?<![A-Za-z0-9_]){re.escape(name)}\s*\(\s*\)"
-        )
-        for name in names
-    }
+    while True:
+        start = text.find(target, position)
 
-    for index, line in enumerate(lines):
-        code, comment, ending = split_comment(line)
+        if start < 0:
+            return text
 
-        for name, pattern in patterns.items():
-            code = pattern.sub(f"{name}({DUMMY_SITE})", code)
+        if start and (
+            text[start - 1].isalnum()
+            or text[start - 1] == "_"
+        ):
+            position = start + 1
+            continue
 
-        lines[index] = code + comment + ending
+        end = text.find(")", start + len(target))
+
+        if end < 0:
+            return text
+
+        inside = text[start + len(target):end]
+
+        if dummy and not inside.strip():
+            inside = DUMMY_SITE
+        else:
+            parts = inside.split(",")
+
+            for i, part in enumerate(parts):
+                lead = part[:len(part) - len(part.lstrip())]
+                value = part.lstrip()
+
+                for old, new in numeric.items():
+                    if (
+                        value == old
+                        or value.startswith(old + "!")
+                        or value.startswith(old + "~")
+                    ):
+                        parts[i] = lead + new + value[len(old):]
+                        break
+
+            inside = ",".join(parts)
+
+        text = text[:start] + target + inside + text[end:]
+        position = start + len(target) + len(inside) + 1
+
+
+def normalize_sites(lines):
+    changes = molecule_changes(lines)
+    result = []
+
+    for line in lines:
+        code, comment = split_comment(line)
+
+        for molecule, change in changes.items():
+            code = replace_sites(code, molecule, change)
+
+        result.append(code + comment)
+
+    return result
+
+
+def read_parameters(lines):
+    block = find_block(lines, "parameters")
+    values = {}
+
+    if block is None:
+        return values
+
+    for line in lines[block[0] + 1:block[1]]:
+        parts = split_comment(line)[0].strip().split(None, 1)
+
+        if len(parts) != 2:
+            continue
+
+        name, expression = parts
+
+        try:
+            values[name] = float(
+                eval(
+                    expression.lstrip("= "),
+                    {"__builtins__": {}},
+                    values,
+                )
+            )
+        except (
+            ValueError,
+            TypeError,
+            SyntaxError,
+            NameError,
+            ZeroDivisionError,
+        ):
+            pass
+
+    return values
 
 
 def fix_populations(lines):
-    found = block(lines, "seed species") or block(lines, "species")
-    if found is None:
-        raise ValueError("seed species or species block is missing")
+    block = (
+        find_block(lines, "seed species")
+        or find_block(lines, "species")
+    )
 
-    parameters, parameter_indexes = parameter_definitions(lines)
-    first, last = found
-    used_parameters = set()
+    if block is None:
+        return lines
 
-    for index in range(first + 1, last):
-        code, comment, ending = split_comment(lines[index])
-        words = code.split()
+    values = read_parameters(lines)
 
-        if len(words) < 2:
+    for i in range(block[0] + 1, block[1]):
+        raw = lines[i]
+        newline = "\n" if raw.endswith("\n") else ""
+        body = raw[:-1] if newline else raw
+        code, comment = split_comment(body)
+        parts = code.strip().rsplit(None, 1)
+
+        if len(parts) != 2:
             continue
 
-        value = words[-1]
-        direct = decimal_number(value)
+        species, token = parts
 
-        if direct is not None:
-            fixed = integer_text(direct, "species population")
-            if fixed != value:
-                position = code.rfind(value)
-                code = code[:position] + fixed + code[position + len(value):]
-                lines[index] = code + comment + ending
-            continue
-
-        if value not in parameters:
-            raise ValueError(
-                f"species population is not numeric or a known parameter: {value}"
-            )
-
-        used_parameters.add(value)
-
-    for name in used_parameters:
         try:
-            resolved = expression_value(
-                parameters[name],
-                parameters,
-                {name},
+            population = (
+                values[token]
+                if token in values
+                else float(token)
             )
-        except (SyntaxError, ArithmeticError, ValueError) as error:
-            raise ValueError(
-                f"could not evaluate population parameter {name}: "
-                f"{parameters[name]}"
-            ) from error
-
-        fixed = integer_text(resolved, f"population parameter {name}")
-        index = parameter_indexes[name]
-        lines[index] = replace_parameter_value(lines[index], name, fixed)
-
-
-def top_level_split(text):
-    items = []
-    start = 0
-    depth = 0
-    quote = None
-    escaped = False
-
-    for index, char in enumerate(text):
-        if quote:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == quote:
-                quote = None
+        except ValueError:
             continue
 
-        if char in "'\"":
-            quote = char
-        elif char in "([{":
+        if population < 0:
+            raise ValueError(
+                "Negative population for " + species
+            )
+
+        integer = int(population + 0.5)
+
+        if abs(population - integer) > 1e-9:
+            print(
+                f"Warning: rounding {species} "
+                f"from {population} to {integer}"
+            )
+
+        indent = code[:len(code) - len(code.lstrip())]
+        spacer = " " if comment else ""
+
+        lines[i] = (
+            f"{indent}{species} {integer}"
+            f"{spacer}{comment}{newline}"
+        )
+
+    return lines
+
+
+def find_simulation(lines):
+    for start, line in enumerate(lines):
+        if call_name(line) not in SIM_NAMES:
+            continue
+
+        call = ""
+        depth = 0
+
+        for line in lines[start:]:
+            code = split_comment(line)[0]
+            call += code.strip() + " "
+            depth += code.count("(") - code.count(")")
+
+            if depth <= 0:
+                return call.strip()
+
+    return ""
+
+
+def split_options(text):
+    parts = []
+    current = ""
+    depth = 0
+
+    for char in text:
+        if char == "," and depth == 0:
+            parts.append(current.strip())
+            current = ""
+            continue
+
+        if char in "([{":
             depth += 1
         elif char in ")]}":
             depth -= 1
-        elif char == "," and depth == 0:
-            items.append(text[start:index].strip())
-            start = index + 1
 
-    items.append(text[start:].strip())
-    return [item for item in items if item]
+        current += char
+
+    if current.strip():
+        parts.append(current.strip())
+
+    return parts
 
 
-def convert_simulate(call):
-    match = re.match(
-        r"\s*(simulate(?:_ode|_ssa|_nf)?)\s*\((.*)\)\s*;?\s*$",
-        call,
-        re.IGNORECASE | re.DOTALL,
-    )
-    if not match:
-        raise ValueError("could not parse simulation action")
+def make_nf_simulation(call):
+    if "{" not in call or "}" not in call:
+        return (
+            'simulate({method=>"nf", '
+            "t_end=>100, n_steps=>20})"
+        )
 
-    inside = match.group(2).strip()
+    options = call[
+        call.find("{") + 1:call.rfind("}")
+    ]
 
-    if not (inside.startswith("{") and inside.endswith("}")):
-        raise ValueError("simulation action must contain {...} options")
-
-    options = top_level_split(inside[1:-1])
     kept = []
 
-    for option in options:
-        key, separator, _ = option.partition("=>")
-        normalized = key.strip().lower()
+    for option in split_options(options):
+        key = option.split("=>", 1)[0].strip().lower()
 
-        if separator and normalized in {"method", "suffix"}:
-            continue
+        if key not in ("method", "suffix"):
+            kept.append(option)
 
-        kept.append(option.strip())
+    if not kept:
+        kept = ["t_end=>100", "n_steps=>20"]
 
-    kept.insert(0, 'method=>"nf"')
-    return "simulate({" + ", ".join(kept) + "})"
-
-
-def action_name(code):
-    match = re.match(r"\s*([A-Za-z_]\w*)\s*\(", code)
-    return match.group(1) if match else None
+    return (
+        "simulate({"
+        + ", ".join(['method=>"nf"'] + kept)
+        + "})"
+    )
 
 
 def remove_old_actions(lines):
-    """Remove active legacy/action-block actions and return the simulation call."""
-    simulate = None
-    action_comments = []
-    actions = block(lines, "actions")
+    block = find_block(lines, "actions")
 
-    if actions is not None:
-        first, last = actions
-        body = lines[first + 1:last]
-        scan_start, scan_end = first, last + 1
+    if block:
+        lines = (
+            lines[:block[0]]
+            + lines[block[1] + 1:]
+        )
 
-        for line in body:
-            _, comment, _ = split_comment(line)
-            if comment:
-                action_comments.append(comment)
-    else:
-        scan_start, scan_end = 0, len(lines)
+    result = []
+    i = 0
 
-    remove_indexes = set()
-    index = scan_start
-
-    while index < scan_end:
-        if index >= len(lines):
-            break
-
-        code, _, _ = split_comment(lines[index])
-        name = action_name(code)
-
-        if name not in REMOVED_ACTIONS:
-            index += 1
+    while i < len(lines):
+        if call_name(lines[i]) not in ACTION_NAMES:
+            result.append(lines[i])
+            i += 1
             continue
 
-        start = index
-        text_parts = []
-        depth = 0
-        started = False
+        code = split_comment(lines[i])[0]
+        depth = code.count("(") - code.count(")")
+        i += 1
 
-        while index < scan_end and index < len(lines):
-            part, _, _ = split_comment(lines[index])
-            text_parts.append(part.strip())
+        while depth > 0 and i < len(lines):
+            code = split_comment(lines[i])[0]
+            depth += code.count("(") - code.count(")")
+            i += 1
 
-            for char in part:
-                if char == "(":
-                    depth += 1
-                    started = True
-                elif char == ")" and started:
-                    depth -= 1
-
-            remove_indexes.add(index)
-            index += 1
-
-            if started and depth == 0:
-                break
-
-        call = " ".join(text_parts).strip()
-
-        if name in SIMULATE_NAMES:
-            simulate = convert_simulate(call)
-
-    if actions is not None:
-        first, last = actions
-        del lines[first:last + 1]
-    else:
-        lines[:] = [
-            line for idx, line in enumerate(lines)
-            if idx not in remove_indexes
-        ]
-
-    if simulate is None:
-        raise ValueError("active simulation action is missing")
-
-    return simulate, action_comments
+    return result
 
 
-def insert_actions(lines, simulate, comments):
-    new_lines = ["begin actions\n"]
+def insert_commands(lines, simulation):
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
 
-    for comment in comments:
-        new_lines.append("  " + comment.rstrip() + "\n")
-
-    new_lines.extend([
-        "  writeXML()\n",
-        "  " + simulate + "\n",
-        "end actions\n",
-    ])
-
-    model = block(lines, "model")
-
-    if model is None:
-        if lines and lines[-1].strip():
-            lines.append("\n")
-        lines.extend(new_lines)
-        return
-
-    _, model_end = model
-    lines[model_end:model_end] = new_lines
+    return lines + [
+        "\nwriteXML()\n",
+        simulation + "\n",
+    ]
 
 
 def convert(input_file, force=False):
     source = Path(input_file).expanduser().resolve()
 
-    if not source.is_file():
-        raise ValueError(f"file not found: {source}")
-
-    if source.suffix.lower() != ".bngl":
-        raise ValueError("input file must end in .bngl")
-
-    if source.stem.endswith("_molclustpy"):
-        raise ValueError("file already appears converted")
-
-    output = source.with_name(source.stem + "_molclustpy.bngl")
-
-    if output.exists() and not force:
+    if (
+        not source.is_file()
+        or source.suffix.lower() != ".bngl"
+    ):
         raise ValueError(
-            f"{output.name} already exists; use --force to replace it"
+            "Input must be a valid .bngl file: "
+            + str(source)
         )
 
-    lines = source.read_text(encoding="utf-8").splitlines(keepends=True)
+    output = source.with_name(
+        source.stem + "_molclustpy.bngl"
+    )
 
-    empty_names = declared_empty_molecules(lines)
-    replace_empty_sites(lines, empty_names)
-    fix_populations(lines)
-    simulate, comments = remove_old_actions(lines)
-    insert_actions(lines, simulate, comments)
+    if output.exists() and not force:
+        raise FileExistsError(
+            "Output exists; use --force: "
+            + str(output)
+        )
+
+    lines = source.read_text(
+        encoding="utf-8"
+    ).splitlines(keepends=True)
+
+    lines = normalize_sites(lines)
+    lines = fix_populations(lines)
+
+    simulation = make_nf_simulation(
+        find_simulation(lines)
+    )
+
+    lines = remove_old_actions(lines)
+    lines = insert_commands(lines, simulation)
 
     output.write_text(
-        "".join(lines).rstrip() + "\n",
+        "".join(lines),
         encoding="utf-8",
     )
 
@@ -432,23 +384,28 @@ def convert(input_file, force=False):
 
 
 def main():
-    force = any(item in ("--force", "-f") for item in sys.argv[1:])
-    arguments = [
-        item for item in sys.argv[1:]
-        if item not in ("--force", "-f")
-    ]
+    args = sys.argv[1:]
+    force = "--force" in args
+    files = [x for x in args if x != "--force"]
 
-    if len(arguments) != 1:
-        print("Usage: python prepare_mcp.py model.bngl [--force]")
+    if len(files) != 1:
+        print(
+            "Usage: python prepare_mcp.py "
+            "model.bngl [--force]"
+        )
         return 1
 
     try:
-        print("Created:", convert(arguments[0], force))
-    except (ValueError, OSError, UnicodeError) as error:
-        print("ERROR:", error, file=sys.stderr)
-        return 1
+        print("Wrote:", convert(files[0], force))
+        return 0
 
-    return 0
+    except (
+        ValueError,
+        OSError,
+        UnicodeError,
+    ) as error:
+        print("Error:", error, file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
